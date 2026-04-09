@@ -29,12 +29,12 @@ def sanitize_filename(doi: str, title: str = "") -> str:
     return f"{safe_name}.pdf"
 
 
-def download_pdf(url: str, save_path: Path) -> bool:
+def download_pdf(row: pd.Series, save_path: Path) -> bool:
     """
-    Download PDF from URL with error handling.
+    Download PDF natively using PyAlex w.pdf.download().
 
     Args:
-        url: URL to download from
+        row: Pandas Series representing the paper metadata
         save_path: Path to save the PDF
 
     Returns:
@@ -46,42 +46,30 @@ def download_pdf(url: str, save_path: Path) -> bool:
         return True
 
     try:
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                         "AppleWebKit/537.36 (KHTML, like Gecko) "
-                         "Chrome/91.0.4472.124 Safari/537.36"
-        }
-
-        response = requests.get(
-            url,
-            timeout=PDF_REQUEST_TIMEOUT,
-            headers=headers,
-            allow_redirects=True
-        )
-
-        # Check if response is PDF
-        content_type = response.headers.get("Content-Type", "")
-        if "application/pdf" not in content_type.lower():
-            logger.warning(f"  URL does not return PDF (Content-Type: {content_type})")
+        from pyalex import Works
+        openalex_id = row.get("openalex_id")
+        
+        # We need the OpenAlex ID to fetch the internal PDF data
+        if pd.isna(openalex_id) or not openalex_id:
+            logger.warning("  ✗ Missing OpenAlex ID. Cannot use native PDF download.")
             return False
 
-        # Save PDF
-        with open(save_path, "wb") as f:
-            f.write(response.content)
-
-        logger.info(f"  ✓ Downloaded: {save_path.name} ({len(response.content) / 1024:.1f} KB)")
-        return True
-
-    except requests.exceptions.Timeout:
-        logger.error(f"  ✗ Timeout downloading from {url}")
-        return False
-
-    except requests.exceptions.RequestException as e:
-        logger.error(f"  ✗ Request error: {e}")
-        return False
+        # Clean the ID string (e.g. from https://openalex.org/W2741809807 to W2741809807)
+        short_id = str(openalex_id).replace("https://openalex.org/", "")
+        
+        # Recupera o objeto Work diretamente
+        w = Works()[short_id]
+        
+        if hasattr(w, "pdf") and w.pdf:
+            w.pdf.download(str(save_path))
+            logger.info(f"  ✓ Downloaded via PyAlex native PDF: {save_path.name}")
+            return True
+        else:
+            logger.warning(f"  ✗ PyAlex native PDF property not available for this paper.")
+            return False
 
     except Exception as e:
-        logger.error(f"  ✗ Unexpected error: {e}")
+        logger.error(f"  ✗ Unexpected error fetching native PDF: {e}")
         return False
 
 
@@ -119,8 +107,8 @@ def download_papers(df: pd.DataFrame) -> pd.DataFrame:
 
         save_path = PDF_DIR / filename
 
-        # Download PDF
-        success = download_pdf(row["oa_url"], save_path)
+        # Download PDF using PyAlex
+        success = download_pdf(row, save_path)
 
         download_results.append({
             "doi": row["doi"],

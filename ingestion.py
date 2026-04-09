@@ -4,10 +4,9 @@ import logging
 from typing import Optional
 import pandas as pd
 from pyalex import Works, config as pyalex_config
-from config import OPENALEX_QUERY, OPENALEX_EMAIL, INGESTED_DATA_CSV
+from config import OPENALEX_QUERY, OPENALEX_SEMANTIC_QUERY, OPENALEX_EMAIL, INGESTED_DATA_CSV
 
 logger = logging.getLogger(__name__)
-
 
 def setup_pyalex():
     """Configure pyalex with email for polite pool access."""
@@ -97,12 +96,13 @@ def ingest_papers(max_results: int = 200) -> pd.DataFrame:
     """
     setup_pyalex()
 
-    logger.info(f"Querying OpenAlex with: {OPENALEX_QUERY}")
-    logger.info(f"Max results: {max_results}")
-
     try:
-        # Usa .paginate() para iterar por várias páginas até bater o max_results
-        pager = Works().search(OPENALEX_QUERY).paginate(per_page=200)
+        if OPENALEX_SEMANTIC_QUERY:
+            logger.info(f"Querying OpenAlex SEMANTICALLY with: {OPENALEX_SEMANTIC_QUERY}")
+            pager = Works().similar(OPENALEX_SEMANTIC_QUERY).paginate(method="page", per_page=50)
+        else:
+            logger.info(f"Querying OpenAlex with BOOLEAN: {OPENALEX_QUERY}")
+            pager = Works().search(OPENALEX_QUERY).paginate(per_page=200)
         
         papers = []
         for page in pager:

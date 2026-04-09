@@ -16,6 +16,7 @@ OUTPUT_DIR.mkdir(exist_ok=True)
 # OpenAlex Query Configuration
 # Equivalente OpenAlex da sua string de busca na Seção 3.2.2
 OPENALEX_QUERY = '("machine learning" OR "deep learning" OR "Kolmogorov-Arnold Networks" OR "KANs") AND ("interpretable" OR "explainable" OR "uncertainty quantification" OR "conformal prediction" OR "causal inference" OR "fairness") AND ("healthcare" OR "clinical" OR "MIMIC-IV" OR "ICU")'
+OPENALEX_SEMANTIC_QUERY = "Kolmogorov-Arnold Networks and conformal prediction for causal survival analysis in intensive care"
 OPENALEX_EMAIL = "llbfarias@inf.ufrgs.br"  # Set this to get into the polite pool
 
 # LLM Configuration
