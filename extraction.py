@@ -1,13 +1,13 @@
-"""Full-text extraction and matrix generation module."""
-
 import logging
+import re
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Dict, Any, List, Type
 import pandas as pd
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, create_model
 import fitz  # PyMuPDF
 import ollama
+import json
 from config import (
     OLLAMA_MODEL,
     EXTRACTION_CONTEXT_WINDOW,
@@ -16,263 +16,222 @@ from config import (
     FINAL_MATRIX_CSV,
     FINAL_MATRIX_EXCEL,
 )
+from config_loader import ConfigLoader
 
 logger = logging.getLogger(__name__)
 
+class DataExtractor:
+    """Handles parsing and extracting structured information from paper PDFs."""
 
-class ExtractionResult(BaseModel):
-    """Pydantic schema for structured extraction from full text."""
+    def extract_all_papers(self, df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Extract information from all papers with downloaded PDFs.
+        """
+        logger.info(f"Starting extraction for papers with PDFs")
+        
+        config_loader = ConfigLoader()
+        config: Dict[str, Any] = config_loader.load_config()
+        extraction_fields_config: List[Dict[str, Any]] = config.get("extraction_fields", [])
+        prompt_template: str = config.get("extraction_prompt", "")
+        instructions: str = config.get("extraction_instructions", "")
 
-    proposed_architecture: str = Field(
-        description="Description of the proposed neural network architecture, "
-                   "specifically focusing on KAN or related structures"
-    )
-    risk_metrics_used: str = Field(
-        description="Clinical risk metrics, scores, or outcomes used in the study "
-                   "(e.g., APACHE, SOFA, mortality, length of stay)"
-    )
-    causal_inference_method: str = Field(
-        description="Causal inference methodology employed (e.g., propensity scores, "
-                   "instrumental variables, do-calculus, counterfactual reasoning)"
-    )
-    limitations: str = Field(
-        description="Key limitations mentioned by the authors regarding their approach"
-    )
+        if not extraction_fields_config:
+            logger.error("No extraction fields found in configuration!")
+            df["extraction_successful"] = False
+            return df
 
+        DynamicModel: Type[BaseModel] = self.__get_dynamic_extraction_model(extraction_fields_config)
+        field_names: List[str] = [field["name"] for field in extraction_fields_config]
 
-EXTRACTION_PROMPT_TEMPLATE = """You are an expert research assistant extracting methodological details from a paper on Conformalized Kolmogorov-Arnold Networks, Causal Inference, and Clinical Risk Prediction.
+        df_with_pdfs: pd.DataFrame = df[df["pdf_downloaded"] == True].copy()
+        
+        if df_with_pdfs.empty:
+            logger.warning("No PDFs available for extraction. Skipping LLM processing.")
+            df["extraction_successful"] = False
+            for col in field_names:
+                if col not in df.columns:
+                    df[col] = pd.NA
+            return df
 
-**Task:** Extract the following structured information from the paper:
+        logger.info(f"Papers with PDFs: {len(df_with_pdfs)}")
 
-1. **Proposed Architecture**: Describe the neural network architecture, focusing on KAN-specific details
-2. **Risk Metrics Used**: Identify clinical risk metrics, scores, or outcome measures
-3. **Causal Inference Method**: Describe the causal inference methodology employed
-4. **Limitations**: Summarize key limitations mentioned by the authors
+        results: List[Dict[str, Any]] = []
+        records: List[Dict[str, Any]] = df_with_pdfs.to_dict('records')
 
-**Instructions:**
-- Be specific and technical
-- Quote exact metric names when possible
-- If information is not present, state "Not mentioned" or "Not applicable"
-- Keep responses focused and concise (2-3 sentences per field)
+        for idx, row in enumerate(records):
+            logger.info(f"Extracting paper {idx + 1}/{len(records)}: {str(row.get('title', ''))[:60]}...")
 
-**Full Paper Text:**
+            pdf_path: Path = Path(str(row["pdf_path"]))
+            if not pdf_path.exists():
+                logger.warning(f"  ✗ PDF file not found: {pdf_path}")
+                row["extraction_successful"] = False
+                results.append(row)
+                continue
 
-{full_text}
+            result: Optional[BaseModel] = self.__extract_from_paper(
+                pdf_path, DynamicModel, prompt_template, instructions
+            )
 
-Extract the requested information in structured JSON format.
-"""
+            if result:
+                logger.info("  ✓ Extraction successful")
+                extracted_data: Dict[str, Any] = {"extraction_successful": True}
+                for field_name in field_names:
+                    extracted_data[field_name] = getattr(result, field_name, "Not mentioned")
+                row.update(extracted_data)
+            else:
+                logger.error("  ✗ Extraction failed")
+                row["extraction_successful"] = False
 
+            results.append(row)
 
-def extract_text_from_pdf(pdf_path: Path) -> Optional[str]:
-    """
-    Extract text from PDF using PyMuPDF.
+            if idx < len(records) - 1:
+                time.sleep(THERMAL_SLEEP_INTERVAL)
 
-    Args:
-        pdf_path: Path to PDF file
-
-    Returns:
-        Extracted text or None if extraction fails
-    """
-    try:
-        doc = fitz.open(pdf_path)
-
-        text_parts = []
-        for page_num in range(len(doc)):
-            page = doc[page_num]
-            text_parts.append(page.get_text())
-
-        full_text = "\n".join(text_parts)
-        doc.close()
-
-        logger.info(f"  Extracted {len(full_text)} characters from {len(doc)} pages")
-
-        return full_text
-
-    except Exception as e:
-        logger.error(f"  Error extracting text from PDF: {e}")
-        return None
-
-
-def extract_from_paper(pdf_path: Path) -> Optional[ExtractionResult]:
-    """
-    Extract structured information from paper PDF.
-
-    Args:
-        pdf_path: Path to PDF file
-
-    Returns:
-        ExtractionResult or None if extraction fails
-    """
-    # Extract text from PDF
-    full_text = extract_text_from_pdf(pdf_path)
-    if not full_text:
-        return None
-
-    # Truncate if too long (conservative limit)
-    max_chars = EXTRACTION_CONTEXT_WINDOW * 4  # Rough estimate: ~4 chars per token
-    if len(full_text) > max_chars:
-        logger.warning(f"  Text too long ({len(full_text)} chars), truncating to {max_chars}")
-        full_text = full_text[:max_chars]
-
-    prompt = EXTRACTION_PROMPT_TEMPLATE.format(full_text=full_text)
-
-    try:
-        response = ollama.chat(
-            model=OLLAMA_MODEL,
-            messages=[{"role": "user", "content": prompt}],
-            format=ExtractionResult.model_json_schema(),
-            options={
-                "temperature": EXTRACTION_TEMPERATURE,
-                "num_ctx": EXTRACTION_CONTEXT_WINDOW,
-            }
+        extracted_df: pd.DataFrame = pd.DataFrame(results)
+        
+        merge_cols: List[str] = ['doi', 'extraction_successful'] + field_names
+        df_merged: pd.DataFrame = pd.merge(
+            df, 
+            extracted_df[merge_cols], 
+            on="doi", 
+            how="left"
         )
 
-        # Parse structured output
-        result = ExtractionResult.model_validate_json(
-            response["message"]["content"]
-        )
+        df_merged["extraction_successful"] = df_merged["extraction_successful"].fillna(False)
 
-        return result
+        logger.info(f"\nExtraction Summary:")
+        logger.info(f"  Total eligible papers: {len(df)}")
+        logger.info(f"  Papers with PDFs: {len(df_with_pdfs)}")
+        logger.info(f"  Successful extractions: {df_merged['extraction_successful'].sum()}")
 
-    except Exception as e:
-        logger.error(f"  Error during LLM extraction: {e}", exc_info=True)
-        return None
+        return df_merged
 
+    def generate_final_matrix(self, df: pd.DataFrame) -> None:
+        """
+        Generate final reference matrix and export to CSV/Excel.
+        """
+        logger.info("Generating final reference matrix")
+        
+        config_loader = ConfigLoader()
+        config: Dict[str, Any] = config_loader.load_config()
+        extraction_fields_config: List[Dict[str, Any]] = config.get("extraction_fields", [])
+        field_names: List[str] = [field["name"] for field in extraction_fields_config]
 
-def extract_all_papers(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Extract information from all papers with downloaded PDFs.
+        matrix_columns: List[str] = [
+            "title",
+            "authors",
+            "year",
+            "doi"
+        ] + field_names + [
+            "cited_by_count"
+        ]
 
-    Args:
-        df: DataFrame with downloaded papers
+        final_df: pd.DataFrame = df[df["extraction_successful"] == True][matrix_columns].copy()
 
-    Returns:
-        DataFrame with extraction results added
-    """
-    logger.info(f"Starting extraction for papers with PDFs")
+        final_df = final_df.drop_duplicates(subset=['title'], keep='first')
 
-    # Filter papers with downloaded PDFs
-    df_with_pdfs = df[df["pdf_downloaded"] == True].copy()
-    logger.info(f"Papers with PDFs: {len(df_with_pdfs)}")
+        final_df.to_csv(FINAL_MATRIX_CSV, index=False)
+        logger.info(f"Saved final deduplicated matrix to {FINAL_MATRIX_CSV.name}")
 
-    extraction_results = []
+        final_df = final_df.replace(r'[\x00-\x08\x0b-\x0c\x0e-\x1f]', '', regex=True)
 
-    for idx, row in df_with_pdfs.iterrows():
-        logger.info(f"Extracting paper {idx + 1}/{len(df_with_pdfs)}: {row['title'][:60]}...")
+        final_df.to_excel(FINAL_MATRIX_EXCEL, index=False, engine="openpyxl")
+        logger.info(f"Saved final deduplicated matrix to {FINAL_MATRIX_EXCEL.name}")
 
-        pdf_path = Path(row["pdf_path"])
-        if not pdf_path.exists():
-            logger.warning(f"  ✗ PDF file not found: {pdf_path}")
-            extraction_results.append({
-                "doi": row["doi"],
-                "extraction_successful": False,
-                "proposed_architecture": None,
-                "risk_metrics_used": None,
-                "causal_inference_method": None,
-                "limitations": None,
-            })
-            continue
-
-        result = extract_from_paper(pdf_path)
-
-        if result:
-            logger.info(f"  ✓ Extraction successful")
-            extraction_results.append({
-                "doi": row["doi"],
-                "extraction_successful": True,
-                "proposed_architecture": result.proposed_architecture,
-                "risk_metrics_used": result.risk_metrics_used,
-                "causal_inference_method": result.causal_inference_method,
-                "limitations": result.limitations,
-            })
-        else:
-            logger.warning(f"  ✗ Extraction failed")
-            extraction_results.append({
-                "doi": row["doi"],
-                "extraction_successful": False,
-                "proposed_architecture": None,
-                "risk_metrics_used": None,
-                "causal_inference_method": None,
-                "limitations": None,
-            })
-
-        # Thermal management: sleep between heavy requests
-        if idx < len(df_with_pdfs) - 1:
-            time.sleep(THERMAL_SLEEP_INTERVAL)
-
-    # Merge results back to DataFrame
-    results_df = pd.DataFrame(extraction_results)
-    df_merged = df.merge(results_df, on="doi", how="left")
-
-    # Fill NaN for papers without PDFs
-    df_merged["extraction_successful"] = df_merged["extraction_successful"].fillna(False)
-
-    logger.info(f"\nExtraction Summary:")
-    logger.info(f"  Total papers: {len(df)}")
-    logger.info(f"  Papers with PDFs: {len(df_with_pdfs)}")
-    logger.info(f"  Successful extractions: {df_merged['extraction_successful'].sum()}")
-
-    return df_merged
+        logger.info(f"\nFinal matrix contains {len(final_df)} unique papers")
 
 
-def generate_final_matrix(df: pd.DataFrame):
-    """
-    Generate final reference matrix and export to CSV/Excel.
+    def __get_dynamic_extraction_model(self, fields_config: List[Dict[str, Any]]) -> Type[BaseModel]:
+        """Creates a Pydantic model dynamically based on configuration."""
+        field_definitions: Dict[str, Any] = {}
+        for field in fields_config:
+            field_definitions[field["name"]] = (str, Field(description=field["description"]))
+        return create_model('DynamicExtractionResult', **field_definitions)
 
-    Args:
-        df: DataFrame with extraction results
-    """
-    logger.info("Generating final reference matrix")
 
-    # Select columns for final matrix
-    matrix_columns = [
-        "title",
-        "authors",
-        "year",
-        "doi",
-        "proposed_architecture",
-        "risk_metrics_used",
-        "causal_inference_method",
-        "limitations",
-        "cited_by_count",
-    ]
+    def __extract_text_from_pdf(self, pdf_path: Path) -> Optional[str]:
+        """
+        Extract text from the first 12 pages of the PDF to save memory.
+        """
+        try:
+            doc: fitz.Document = fitz.open(pdf_path)
 
-    # Filter to successfully extracted papers
-    final_df = df[df["extraction_successful"] == True][matrix_columns].copy()
+            text_parts: List[str] = []
+            max_pages: int = min(len(doc), 12) 
+            
+            for page_num in range(max_pages):
+                page: fitz.Page = doc[page_num]
+                text_parts.append(page.get_text())
 
-    # Save to CSV
-    final_df.to_csv(FINAL_MATRIX_CSV, index=False)
-    logger.info(f"Saved final matrix to {FINAL_MATRIX_CSV}")
+            full_text: str = "\n".join(text_parts)
+            total_pages: int = len(doc)
+            doc.close()
 
-    # Save to Excel with formatting
-    final_df.to_excel(FINAL_MATRIX_EXCEL, index=False, engine="openpyxl")
-    logger.info(f"Saved final matrix to {FINAL_MATRIX_EXCEL}")
+            logger.info(f"  Extracted {len(full_text)} characters from the first {max_pages} pages (out of {total_pages})")
+            return full_text
 
-    logger.info(f"\nFinal matrix contains {len(final_df)} papers")
+        except Exception as e:
+            logger.error(f"  Error extracting text from PDF: {e}")
+            return None
 
+
+    def __extract_from_paper(self, pdf_path: Path, DynamicModel: Type[BaseModel], prompt_template: str, instructions: str) -> Optional[BaseModel]:
+        """
+        Extract structured information from paper PDF.
+        """
+        full_text: Optional[str] = self.__extract_text_from_pdf(pdf_path)
+        if not full_text:
+            return None
+
+        max_chars: int = EXTRACTION_CONTEXT_WINDOW * 4 
+        if len(full_text) > max_chars:
+            logger.warning(f"  Text too long ({len(full_text)} chars), truncating to {max_chars}")
+            full_text = full_text[:max_chars]
+
+        prompt: str = prompt_template.replace("{full_text}", full_text).replace("{instructions}", instructions)
+
+        try:
+            response: Any = ollama.chat(
+                model=OLLAMA_MODEL,
+                messages=[{"role": "user", "content": prompt}],
+                format=DynamicModel.model_json_schema(),
+                options={
+                    "temperature": EXTRACTION_TEMPERATURE,
+                    "num_ctx": EXTRACTION_CONTEXT_WINDOW,
+                }
+            )
+
+            raw_content: str = str(response["message"]["content"])
+            json_match: Optional[re.Match] = re.search(r'\{.*\}', raw_content, re.DOTALL)
+            clean_json_str: str = json_match.group(0) if json_match else raw_content
+
+            try:
+                return DynamicModel.model_validate_json(clean_json_str)
+            except Exception as strict_error:
+                logger.debug(f"Strict validation failed, attempting loose parsing. Error: {strict_error}")
+                data: Dict[str, Any] = json.loads(clean_json_str)
+                loose_data: Dict[str, Any] = {}
+                for field_name in DynamicModel.model_fields.keys():
+                    loose_data[field_name] = str(data.get(field_name, "Not mentioned"))
+                return DynamicModel(**loose_data)
+
+        except Exception as e:
+            logger.error(f"  Error during LLM extraction: {e}", exc_info=True)
+            return None
 
 if __name__ == "__main__":
-    # Configure logging for standalone execution
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
-    )
-
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
     from config import SCREENED_DATA_CSV
-
-    # Load screened data with download status
-    df = pd.read_csv(SCREENED_DATA_CSV)
-    logger.info(f"Loaded {len(df)} screened papers")
-
-    # Extract from papers
-    df_with_extraction = extract_all_papers(df)
-
-    # Generate final matrix
-    generate_final_matrix(df_with_extraction)
-
-    # Save complete DataFrame
-    df_with_extraction.to_csv(
-        SCREENED_DATA_CSV.parent / "complete_pipeline_results.csv",
-        index=False
-    )
-    logger.info("Saved complete pipeline results")
+    
+    if SCREENED_DATA_CSV.exists():
+        df = pd.read_csv(SCREENED_DATA_CSV)
+        logger.info(f"Loaded {len(df)} screened papers")
+        
+        extractor = DataExtractor()
+        df_with_extraction = extractor.extract_all_papers(df)
+        extractor.generate_final_matrix(df_with_extraction)
+        
+        df_with_extraction.to_csv(SCREENED_DATA_CSV.parent / "complete_pipeline_results.csv", index=False)
+        logger.info("Saved complete pipeline results")
+    else:
+        logger.error("Screened data CSV not found.")

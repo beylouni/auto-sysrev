@@ -1,0 +1,15 @@
+{
+    "project_name": "Draft Project",
+    "openalex_query": "(\"machine learning\") AND (\"healthcare\")",
+    "max_papers": 2,
+    "screening_criteria": "Include all papers",
+    "screening_prompt": "<|think|>\nYou are a highly specialized reviewer for a Systematic Literature Review.\nYour task is to identify relevant papers evaluated against criteria.\nCRITERIA:\n{criteria}\n\nDECISION LOGIC:\n- If it meets the rules, it is ELIGIBLE.\n- Otherwise it is REJECTED.\nProvide your decision in the required JSON format. If REJECTED, specify exactly why.",
+    "extraction_prompt": "You are an expert research assistant for a Systematic Literature Review.\n**Full Paper Text (First pages):**\n\n{full_text}\n\n=========================================\n**CRITICAL INSTRUCTIONS:**\nBased on the text above, extract the methodological details.\nSpecial instructions: {instructions}\n- If information is missing, write 'Not mentioned'.\nYou MUST respond with ONLY a valid JSON object matching the requested schema. Do NOT include greetings or explanations.",
+    "extraction_instructions": "",
+    "extraction_fields": [
+        {
+            "name": "conclusion",
+            "description": "What is the conclusion?"
+        }
+    ]
+}

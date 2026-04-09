@@ -1,8 +1,10 @@
 """Automated screening module using local LLM via Ollama."""
-
-import logging
 import time
-from typing import Optional
+import gc
+import os
+from pathlib import Path
+import logging
+from typing import Optional, Dict, Any, List
 import pandas as pd
 from pydantic import BaseModel, Field
 import ollama
@@ -12,154 +14,141 @@ from config import (
     THERMAL_SLEEP_INTERVAL,
     SCREENED_DATA_CSV,
 )
+from config_loader import ConfigLoader
 
 logger = logging.getLogger(__name__)
 
-
 class ScreeningResult(BaseModel):
-    """Pydantic schema for structured LLM screening output."""
-
+    """Esquema Pydantic para saída estruturada com flag de revisão manual."""
     is_eligible: bool = Field(
-        description="Whether the paper meets inclusion criteria"
+        description="Indica se o artigo atende aos critérios de inclusão."
+    )
+    requires_manual_review: bool = Field(
+        default=False,
+        description="Indica se o avaliador humano deve revisar este artigo devido a ambiguidade ou potencial relevância metodológica oculta."
     )
     rejection_reason: Optional[str] = Field(
         default=None,
-        description="Reason for rejection if not eligible, null otherwise"
+        description="Razão para rejeição ou motivo da dúvida para revisão manual."
     )
 
 
-SCREENING_PROMPT_TEMPLATE = """You are an expert reviewer conducting a systematic literature review on Conformalized Kolmogorov-Arnold Networks (KANs), Causal Inference, and Clinical Risk Prediction.
+class LLMScreener:
+    """Orchestrates paper screening via LLM against dynamically loaded configuration criteria."""
 
-**Inclusion Criteria:**
-- Paper discusses Kolmogorov-Arnold Networks (KANs) or related architectures
-- Paper addresses conformal prediction OR causal inference methods
-- Paper has applications or relevance to clinical settings, patient outcomes, ICU risk prediction, or healthcare
-
-**Exclusion Criteria:**
-- Pure theoretical mathematics with no ML/AI application
-- No mention of KANs, conformal prediction, or causal inference
-- Not related to clinical/healthcare domain
-
-**Paper to Review:**
-
-Title: {title}
-
-Abstract: {abstract}
-
-Based on the inclusion and exclusion criteria, determine if this paper is eligible for the systematic review. If rejected, provide a brief reason.
-"""
-
-
-def screen_paper(title: str, abstract: str) -> ScreeningResult:
-    """
-    Screen a single paper using LLM.
-
-    Args:
-        title: Paper title
-        abstract: Paper abstract
-
-    Returns:
-        ScreeningResult with eligibility decision
-    """
-    if not abstract or len(abstract.strip()) < 50:
-        logger.warning(f"Insufficient abstract for: {title[:50]}...")
-        return ScreeningResult(
-            is_eligible=False,
-            rejection_reason="Insufficient or missing abstract"
-        )
-
-    prompt = SCREENING_PROMPT_TEMPLATE.format(
-        title=title,
-        abstract=abstract
+    SCREENING_USER_TEMPLATE: str = (
+        "Paper Title: {title}\n\n"
+        "Paper Abstract: {abstract}\n"
     )
 
-    try:
-        response = ollama.chat(
-            model=OLLAMA_MODEL,
-            messages=[{"role": "user", "content": prompt}],
-            format=ScreeningResult.model_json_schema(),
-            options={
-                "temperature": SCREENING_TEMPERATURE,
-            }
-        )
+    def screen_papers(self, df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Screen all papers with memory optimization and on-the-fly disk writing.
+        """
+        logger.info(f"Starting screening of {len(df)} papers (Optimized Mode)")
 
-        # Parse structured output
-        result = ScreeningResult.model_validate_json(
-            response["message"]["content"]
-        )
+        config_loader = ConfigLoader()
+        config: Dict[str, Any] = config_loader.load_config()
+        raw_prompt: str = config.get("screening_prompt", "")
+        system_prompt: str = raw_prompt.replace("{criteria}", config.get("screening_criteria", ""))
 
-        return result
+        csv_path: Path = SCREENED_DATA_CSV.parent / "screening_all_results.csv"
+        
+        records: List[Dict[str, Any]] = df.to_dict('records')
+        eligible_records: List[Dict[str, Any]] = []
 
-    except Exception as e:
-        logger.error(f"Error screening paper '{title[:50]}...': {e}")
-        return ScreeningResult(
-            is_eligible=False,
-            rejection_reason=f"Screening error: {str(e)}"
-        )
+        if os.path.exists(csv_path):
+            os.remove(csv_path)
 
+        for idx, row in enumerate(records):
+            logger.info(f"Screening paper {idx + 1}/{len(records)}: {str(row.get('title', ''))[:60]}...")
 
-def screen_papers(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Screen all papers in the DataFrame.
+            result: ScreeningResult = self.__screen_paper(
+                str(row.get("title", "")), 
+                str(row.get("abstract", "")), 
+                system_prompt
+            )
 
-    Args:
-        df: DataFrame with ingested papers
+            row["screening_eligible"] = result.is_eligible
+            row["manual_review"] = getattr(result, 'requires_manual_review', False)
+            row["rejection_reason"] = result.rejection_reason
 
-    Returns:
-        DataFrame containing only eligible papers
-    """
-    logger.info(f"Starting screening of {len(df)} papers")
+            if result.requires_manual_review:
+                logger.info(f"  ⚠ MANUAL REVIEW REQUIRED: {result.rejection_reason}")
+                eligible_records.append(row)
+            elif result.is_eligible:
+                logger.info(f"  ✓ ELIGIBLE")
+                eligible_records.append(row)
+            else:
+                logger.info(f"  ✗ REJECTED: {result.rejection_reason}")
 
-    results = []
+            mode: str = 'a' if idx > 0 else 'w'
+            pd.DataFrame([row]).to_csv(csv_path, mode=mode, header=(mode == 'w'), index=False)
 
-    for idx, row in df.iterrows():
-        logger.info(f"Screening paper {idx + 1}/{len(df)}: {row['title'][:60]}...")
+            del result
+            if idx % 5 == 0:
+                gc.collect()
 
-        result = screen_paper(row["title"], row["abstract"])
+            if idx < len(records) - 1:
+                time.sleep(THERMAL_SLEEP_INTERVAL)
 
-        if result.is_eligible:
-            logger.info(f"  ✓ ELIGIBLE")
-            results.append({
-                **row.to_dict(),
-                "screening_eligible": True,
-                "rejection_reason": None
-            })
+        logger.info(f"Saved all {len(records)} screening results to {csv_path.name}")
+
+        eligible_df: pd.DataFrame = pd.DataFrame(eligible_records)
+        if not eligible_df.empty:
+            eligible_df.to_csv(SCREENED_DATA_CSV, index=False)
+            logger.info(f"Saved {len(eligible_df)} eligible papers to {SCREENED_DATA_CSV.name}")
         else:
-            logger.info(f"  ✗ REJECTED: {result.rejection_reason}")
-            results.append({
-                **row.to_dict(),
-                "screening_eligible": False,
-                "rejection_reason": result.rejection_reason
-            })
+            logger.warning("No papers passed the screening.")
 
-        # Thermal management: sleep between requests
-        if idx < len(df) - 1:
-            time.sleep(THERMAL_SLEEP_INTERVAL)
+        logger.info(f"\nScreening Summary:")
+        logger.info(f"  Total papers: {len(records)}")
+        logger.info(f"  Eligible/Manual Review: {len(eligible_df)}")
+        logger.info(f"  Rejected: {len(records) - len(eligible_df)}")
 
-    # Create DataFrame with all results
-    results_df = pd.DataFrame(results)
+        return eligible_df
 
-    # Save complete results
-    results_df.to_csv(SCREENED_DATA_CSV.parent / "screening_all_results.csv", index=False)
-    logger.info(f"Saved all screening results to screening_all_results.csv")
+    def __screen_paper(self, title: str, abstract: str, system_prompt: str) -> ScreeningResult:
+        """
+        Screen paper using System Prompt + User Prompt.
+        """
+        if not abstract or len(abstract.strip()) < 50:
+            logger.warning(f"Insufficient abstract for: {title[:50]}...")
+            return ScreeningResult(
+                is_eligible=False, 
+                rejection_reason="Insufficient abstract"
+            )
 
-    # Filter to eligible only
-    eligible_df = results_df[results_df["screening_eligible"] == True].copy()
+        context_abstract: str = abstract
 
-    # Save eligible papers
-    eligible_df.to_csv(SCREENED_DATA_CSV, index=False)
-    logger.info(f"Saved {len(eligible_df)} eligible papers to {SCREENED_DATA_CSV}")
+        try:
+            gemma4_options: Dict[str, Any] = {
+                "temperature": 1.0, 
+                "top_p": 0.95,
+                "top_k": 64
+            }
 
-    logger.info(f"\nScreening Summary:")
-    logger.info(f"  Total papers: {len(df)}")
-    logger.info(f"  Eligible: {len(eligible_df)}")
-    logger.info(f"  Rejected: {len(df) - len(eligible_df)}")
-
-    return eligible_df
-
+            response: Any = ollama.chat(
+                model=OLLAMA_MODEL,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": self.SCREENING_USER_TEMPLATE.format(title=title, abstract=context_abstract)}
+                ],
+                format=ScreeningResult.model_json_schema(),
+                options=gemma4_options
+            )
+            
+            content = response["message"]["content"]
+            if isinstance(content, str):
+                 return ScreeningResult.model_validate_json(content)
+            else:
+                 return ScreeningResult(is_eligible=False, rejection_reason="LLM response invalid")
+            
+        except Exception as e:
+            logger.error(f"Error screening paper '{title[:50]}...': {e}")
+            return ScreeningResult(is_eligible=False, rejection_reason=f"Screening error: {str(e)}")
 
 if __name__ == "__main__":
-    # Configure logging for standalone execution
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
@@ -167,10 +156,9 @@ if __name__ == "__main__":
 
     from config import INGESTED_DATA_CSV
 
-    # Load ingested data
     df = pd.read_csv(INGESTED_DATA_CSV)
     logger.info(f"Loaded {len(df)} ingested papers")
 
-    # Screen papers
-    eligible_df = screen_papers(df)
+    screener = LLMScreener()
+    eligible_df = screener.screen_papers(df)
     print(f"\n{len(eligible_df)} papers passed screening")

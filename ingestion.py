@@ -1,142 +1,142 @@
 """Data ingestion module using OpenAlex API."""
 
 import logging
-from typing import Optional
+from typing import Optional, Dict, Any, List
 import pandas as pd
 from pyalex import Works, config as pyalex_config
-from config import OPENALEX_QUERY, OPENALEX_EMAIL, INGESTED_DATA_CSV
+from config import OPENALEX_EMAIL, INGESTED_DATA_CSV
+from config_loader import ConfigLoader
 
 logger = logging.getLogger(__name__)
 
+class OpenAlexIngestor:
+    """Ingests data from OpenAlex API based on the loaded configuration."""
 
-def setup_pyalex():
-    """Configure pyalex with email for polite pool access."""
-    if OPENALEX_EMAIL:
-        pyalex_config.email = OPENALEX_EMAIL
-        logger.info(f"PyAlex configured with email: {OPENALEX_EMAIL}")
+    def ingest_papers(self) -> pd.DataFrame:
+        """
+        Query OpenAlex API and retrieve paper metadata.
 
+        Returns:
+            DataFrame containing paper metadata
+        """
+        self.__setup_pyalex()
+        config_loader = ConfigLoader()
+        config = config_loader.load_config()
+        openalex_query: str = config.get("openalex_query", "")
+        max_results: int = config.get("max_papers", 200)
 
-def extract_paper_metadata(work: dict) -> dict:
-    """
-    Extract relevant metadata from an OpenAlex work object.
+        logger.info(f"Querying OpenAlex with: {openalex_query}")
+        logger.info(f"Max results: {max_results}")
 
-    Args:
-        work: OpenAlex work dictionary
+        try:
+            pager = Works().search(openalex_query).paginate(per_page=200)
+            
+            papers: List[Dict[str, Any]] = []
+            for page in pager:
+                for work in page:
+                    metadata: Dict[str, Any] = self.__extract_paper_metadata(work)
 
-    Returns:
-        Dictionary with extracted metadata
-    """
-    # Extract open access URL
-    oa_url = None
-    if work.get("open_access") and work["open_access"].get("oa_url"):
-        oa_url = work["open_access"]["oa_url"]
+                    if metadata["abstract"]:
+                        metadata["abstract"] = self.__reconstruct_abstract(metadata["abstract"])
+                    else:
+                        metadata["abstract"] = ""
 
-    # Extract authors
-    authors = []
-    if work.get("authorships"):
-        authors = [
-            authorship.get("author", {}).get("display_name", "Unknown")
-            for authorship in work["authorships"]
-        ]
-    authors_str = "; ".join(authors) if authors else "Unknown"
+                    papers.append(metadata)
 
-    return {
-        "title": work.get("title", "No title"),
-        "abstract": work.get("abstract_inverted_index", None),
-        "authors": authors_str,
-        "year": work.get("publication_year"),
-        "doi": work.get("doi"),
-        "oa_url": oa_url,
-        "openalex_id": work.get("id"),
-        "cited_by_count": work.get("cited_by_count", 0),
-    }
+                    if len(papers) >= max_results:
+                        break
+                
+                if len(papers) >= max_results:
+                    break
 
+            logger.info(f"Retrieved {len(papers)} papers from OpenAlex")
 
-def reconstruct_abstract(inverted_index: Optional[dict]) -> str:
-    """
-    Reconstruct abstract from OpenAlex inverted index format.
+            df: pd.DataFrame = pd.DataFrame(papers)
+            df.to_csv(INGESTED_DATA_CSV, index=False)
+            logger.info(f"Saved ingested data to {INGESTED_DATA_CSV}")
 
-    Args:
-        inverted_index: Dictionary mapping words to position lists
+            logger.info(f"Papers with abstracts: {df['abstract'].notna().sum()}")
+            logger.info(f"Papers with OA URLs: {df['oa_url'].notna().sum()}")
 
-    Returns:
-        Reconstructed abstract string
-    """
-    if not inverted_index:
-        return ""
+            return df
 
-    # Create a list of (position, word) tuples
-    word_positions = []
-    for word, positions in inverted_index.items():
-        for pos in positions:
-            word_positions.append((pos, word))
+        except Exception as e:
+            logger.error(f"Error during ingestion: {e}", exc_info=True)
+            raise
 
-    # Sort by position and join
-    word_positions.sort(key=lambda x: x[0])
-    return " ".join([word for _, word in word_positions])
+    def __setup_pyalex(self) -> None:
+        """Configure pyalex with email for polite pool access."""
+        if OPENALEX_EMAIL:
+            pyalex_config.email = OPENALEX_EMAIL
+            logger.info(f"PyAlex configured with email: {OPENALEX_EMAIL}")
 
+    def __extract_paper_metadata(self, work: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Extract relevant metadata from an OpenAlex work object.
 
-def ingest_papers(max_results: int = 200) -> pd.DataFrame:
-    """
-    Query OpenAlex API and retrieve paper metadata.
+        Args:
+            work: OpenAlex work dictionary
 
-    Args:
-        max_results: Maximum number of papers to retrieve
-
-    Returns:
-        DataFrame containing paper metadata
-    """
-    setup_pyalex()
-
-    logger.info(f"Querying OpenAlex with: {OPENALEX_QUERY}")
-    logger.info(f"Max results: {max_results}")
-
-    try:
-        # Query OpenAlex
-        works = Works().search(OPENALEX_QUERY).get(per_page=200)
-
-        papers = []
-        for work in works:
-            metadata = extract_paper_metadata(work)
-
-            # Reconstruct abstract from inverted index
-            if metadata["abstract"]:
-                metadata["abstract"] = reconstruct_abstract(metadata["abstract"])
-            else:
-                metadata["abstract"] = ""
-
-            papers.append(metadata)
-
-            if len(papers) >= max_results:
+        Returns:
+            Dictionary with extracted metadata
+        """
+        oa_url: Optional[str] = None
+        if work.get("open_access") and work["open_access"].get("oa_url"):
+            oa_url = work["open_access"]["oa_url"]
+        
+        for location in work.get("locations", []):
+            if "arxiv" in (location.get("landing_page_url") or "").lower():
+                landing: str = location.get("landing_page_url", "")
+                oa_url = landing.replace("abs", "pdf") if "abs" in landing else oa_url
                 break
 
-        logger.info(f"Retrieved {len(papers)} papers from OpenAlex")
+        authors: List[str] = []
+        if work.get("authorships"):
+            authors = [
+                authorship.get("author", {}).get("display_name", "Unknown")
+                for authorship in work["authorships"]
+            ]
+        authors_str: str = "; ".join(authors) if authors else "Unknown"
 
-        # Create DataFrame
-        df = pd.DataFrame(papers)
+        return {
+            "title": work.get("title", "No title"),
+            "abstract": work.get("abstract_inverted_index", None),
+            "authors": authors_str,
+            "year": work.get("publication_year"),
+            "doi": work.get("doi"),
+            "oa_url": oa_url,
+            "openalex_id": work.get("id"),
+            "cited_by_count": work.get("cited_by_count", 0),
+        }
 
-        # Save to CSV
-        df.to_csv(INGESTED_DATA_CSV, index=False)
-        logger.info(f"Saved ingested data to {INGESTED_DATA_CSV}")
+    def __reconstruct_abstract(self, inverted_index: Optional[Dict[str, List[int]]]) -> str:
+        """
+        Reconstruct abstract from OpenAlex inverted index format.
 
-        # Log statistics
-        logger.info(f"Papers with abstracts: {df['abstract'].notna().sum()}")
-        logger.info(f"Papers with OA URLs: {df['oa_url'].notna().sum()}")
+        Args:
+            inverted_index: Dictionary mapping words to position lists
 
-        return df
+        Returns:
+            Reconstructed abstract string
+        """
+        if not inverted_index:
+            return ""
 
-    except Exception as e:
-        logger.error(f"Error during ingestion: {e}", exc_info=True)
-        raise
+        word_positions: List[tuple[int, str]] = []
+        for word, positions in inverted_index.items():
+            for pos in positions:
+                word_positions.append((pos, word))
 
+        word_positions.sort(key=lambda x: x[0])
+        return " ".join([word for _, word in word_positions])
 
 if __name__ == "__main__":
-    # Configure logging for standalone execution
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
     )
 
-    df = ingest_papers()
+    ingestor = OpenAlexIngestor()
+    df = ingestor.ingest_papers()
     print(f"\nIngested {len(df)} papers")
     print(f"\nFirst few rows:\n{df.head()}")
