@@ -27,9 +27,18 @@ def extract_paper_metadata(work: dict) -> dict:
         Dictionary with extracted metadata
     """
     # Extract open access URL
+    # Procure onde ele define o oa_url e substitua por isso:
     oa_url = None
     if work.get("open_access") and work["open_access"].get("oa_url"):
         oa_url = work["open_access"]["oa_url"]
+    
+    # Se houver um link de localização que seja do arXiv, use ele!
+    for location in work.get("locations", []):
+        if "arxiv" in (location.get("landing_page_url") or "").lower():
+            # Tenta construir o link direto do PDF do arXiv
+            landing = location.get("landing_page_url")
+            oa_url = landing.replace("abs", "pdf") if "abs" in landing else oa_url
+            break
 
     # Extract authors
     authors = []
@@ -92,21 +101,27 @@ def ingest_papers(max_results: int = 200) -> pd.DataFrame:
     logger.info(f"Max results: {max_results}")
 
     try:
-        # Query OpenAlex
-        works = Works().search(OPENALEX_QUERY).get(per_page=200)
-
+        # Usa .paginate() para iterar por várias páginas até bater o max_results
+        pager = Works().search(OPENALEX_QUERY).paginate(per_page=200)
+        
         papers = []
-        for work in works:
-            metadata = extract_paper_metadata(work)
+        for page in pager:
+            for work in page:
+                metadata = extract_paper_metadata(work)
 
-            # Reconstruct abstract from inverted index
-            if metadata["abstract"]:
-                metadata["abstract"] = reconstruct_abstract(metadata["abstract"])
-            else:
-                metadata["abstract"] = ""
+                # Reconstruct abstract from inverted index
+                if metadata["abstract"]:
+                    metadata["abstract"] = reconstruct_abstract(metadata["abstract"])
+                else:
+                    metadata["abstract"] = ""
 
-            papers.append(metadata)
+                papers.append(metadata)
 
+                # Para se atingiu o limite solicitado
+                if len(papers) >= max_results:
+                    break
+            
+            # Quebra o loop externo das páginas também
             if len(papers) >= max_results:
                 break
 

@@ -7,6 +7,7 @@ This pipeline performs:
 3. PDF download for open access papers
 4. Full-text extraction and structured data extraction
 5. Generation of final reference matrix
+6. Export of LaTeX tables for thesis
 """
 
 import logging
@@ -54,18 +55,39 @@ def check_ollama_connection():
     try:
         import ollama
 
-        # Try to list models
-        models = ollama.list()
-        model_names = [m["name"] for m in models.get("models", [])]
+        # Tenta listar os modelos
+        response = ollama.list()
+        
+        # Lida com a mudança de 'name' para 'model' nas versões da biblioteca
+        model_names = []
+        # Verifica se 'models' está na resposta (pode ser dict ou objeto)
+        models_list = response.get('models', []) if isinstance(response, dict) else response.models
+        
+        for m in models_list:
+            if isinstance(m, dict):
+                # Tenta pegar 'model', se não existir tenta 'name'
+                name = m.get('model') or m.get('name')
+            else:
+                # Caso a biblioteca retorne objetos em vez de dicionários
+                name = getattr(m, 'model', getattr(m, 'name', None))
+            
+            if name:
+                model_names.append(name)
 
         logger.info(f"Ollama is running. Available models: {', '.join(model_names)}")
 
-        if OLLAMA_MODEL not in model_names:
-            logger.warning(f"Target model '{OLLAMA_MODEL}' not found. You may need to pull it:")
-            logger.warning(f"  ollama pull {OLLAMA_MODEL}")
+        # Verifica se o modelo exato está presente ou se precisa remover o ':latest'
+        target = OLLAMA_MODEL
+        if target not in model_names and f"{target}:latest" in model_names:
+            target = f"{target}:latest"
+            logger.info(f"Using '{target}' as a match for '{OLLAMA_MODEL}'")
+
+        if target not in model_names:
+            logger.warning(f"Target model '{OLLAMA_MODEL}' not found. Available: {', '.join(model_names)}")
+            logger.warning(f"  Run: ollama pull {OLLAMA_MODEL}")
             return False
 
-        logger.info(f"✓ Target model '{OLLAMA_MODEL}' is available")
+        logger.info(f"✓ Target model '{target}' is available")
         return True
 
     except Exception as e:
@@ -174,6 +196,18 @@ def run_pipeline(
             logger.info("\n" + "=" * 80)
             logger.info("STEP 4: FULL-TEXT EXTRACTION (SKIPPED)")
             logger.info("=" * 80)
+
+        # Step 5: LaTeX Export
+        logger.info("\n" + "=" * 80)
+        logger.info("STEP 5: EXPORTING LATEX TABLES")
+        logger.info("=" * 80)
+        try:
+            import latex_exporter
+            latex_exporter.generate_thesis_tables()
+        except ImportError:
+            logger.warning("Módulo latex_exporter.py não encontrado. Pulei a geração das tabelas.")
+        except Exception as e:
+            logger.error(f"Erro ao gerar as tabelas LaTeX: {e}")
 
         logger.info("\n" + "=" * 80)
         logger.info("PIPELINE COMPLETED SUCCESSFULLY")

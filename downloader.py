@@ -1,5 +1,5 @@
 """PDF retrieval module for downloading open access papers."""
-
+import hashlib
 import logging
 import time
 import re
@@ -15,26 +15,18 @@ from config import (
 logger = logging.getLogger(__name__)
 
 
-def sanitize_filename(doi: str) -> str:
-    """
-    Convert DOI to valid filename.
-
-    Args:
-        doi: DOI string
-
-    Returns:
-        Sanitized filename
-    """
-    if not doi:
-        return None
-
-    # Remove https://doi.org/ prefix if present
-    doi = doi.replace("https://doi.org/", "")
-
-    # Replace invalid filename characters
-    filename = re.sub(r'[<>:"/\\|?*]', "_", doi)
-
-    return f"{filename}.pdf"
+def sanitize_filename(doi: str, title: str = "") -> str:
+    """Sanitize DOI or title to create a safe filename."""
+    # Se o DOI não existe (NaN, float, ou vazio), usa um hash do título
+    if pd.isna(doi) or not doi:
+        hash_title = hashlib.md5(str(title).encode('utf-8')).hexdigest()[:10]
+        return f"no_doi_paper_{hash_title}.pdf"
+        
+    # Se for texto, limpa o prefixo do DOI
+    doi_str = str(doi).replace("https://doi.org/", "")
+    # Substitui barras e caracteres estranhos por underscore
+    safe_name = "".join([c if c.isalnum() else "_" for c in doi_str])
+    return f"{safe_name}.pdf"
 
 
 def download_pdf(url: str, save_path: Path) -> bool:
